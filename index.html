@@ -1,28 +1,73 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Animated ASCII Portrait</title>
-  <link rel="stylesheet" href="style.css" />
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <canvas id="portrait" aria-label="An animated portrait drawn with ASCII characters"></canvas>
-
-  <!-- Shown only when no photo is embedded yet -->
-  <div id="welcome" hidden>
-    <h1>Animated ASCII Portrait</h1>
-    <p>Turn any photo into a living, breathing portrait made of characters.<br />
-       Your photo stays on your computer: nothing is uploaded.</p>
-    <label class="button">Choose a photo<input id="picker" type="file" accept="image/*" hidden /></label>
-    <p class="small">or drop one anywhere on this page</p>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="m7 4 12 8-12 8z" fill="currentColor"/></symbol>
+  </svg>
+  <input id="picker" type="file" accept="image/*" hidden>
+  <canvas id="portrait" aria-label="Animated portrait drawn with ASCII characters"></canvas>
+  <div id="welcome">
+    <header>
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M2 6h6V2h16v4h6v20h-6v4H8v-4H2z" fill="currentColor" stroke="none"/>
+          <path d="M10 10v5m12-5v5M9 19v2h4v2h6v-2h4v-2" stroke="#0c0b10" stroke-width="3" stroke-linecap="butt"/>
+        </svg>
+        ASCII Studio
+      </div>
+      <span class="privacy"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>Photos stay on your device</span>
+    </header>
+    <main>
+      <section>
+        <h1>Animated<br><span>ASCII Portrait</span></h1>
+        <p>Watch numbers fly in from every edge to form your portrait. Choose a photo with both eyes visible.</p>
+        <div class="choose">
+          <button class="primary" id="choose"><svg><use href="#upload"/></svg>Choose photo</button>
+          <span>or drag and drop</span>
+        </div>
+      </section>
+      <figure aria-label="Animated ASCII art preview">
+        <canvas id="preview" aria-hidden="true"></canvas>
+        <figcaption>
+          <button id="previewMotion" aria-label="Pause preview"><svg><use href="#pause"/></svg></button>
+          <span>ASCII PREVIEW</span>
+        </figcaption>
+      </figure>
+    </main>
   </div>
 
-  <div id="toast" hidden></div>
-
+  <nav id="controls" aria-label="Portrait tools" hidden>
+    <button id="change"><svg><use href="#upload"/></svg>Change photo</button>
+    <div id="tools">
+      <button id="motion" aria-label="Pause animation" title="Pause or play (P)"><svg><use href="#pause"/></svg></button>
+      <button id="replay" title="Replay the reveal and eye opening (R)"><svg viewBox="0 0 24 24"><path d="M4 10a8.5 8.5 0 1 1 2 8M4 4v6h6"/></svg>Replay</button>
+      <button id="theme" aria-label="Switch theme" title="Switch theme (T)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor"/></svg></button>
+      <button id="fullscreen" aria-label="Fullscreen" title="Fullscreen (F)"><svg viewBox="0 0 24 24"><path d="M9 3H3v6m12-6h6v6M3 15v6h6m12-6v6h-6"/></svg></button>
+    </div>
+    <div id="downloads">
+      <button id="save" aria-label="Save PNG" title="Save current frame (S)"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg><span>Save PNG</span></button>
+      <button id="video" class="primary" title="Download the full 18-second animation (V)"><svg viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>Download video</button>
+    </div>
+    <div id="exporting" hidden>
+      <label for="progress">Preparing video <span id="percent">0%</span></label>
+      <progress id="progress" max="100" value="0"></progress>
+      <button id="cancel">Cancel</button>
+    </div>
+  </nav>
+  <div id="toast" role="status" hidden></div>
+  <div id="drop" hidden>Drop your photo here</div>
   <script src="portrait.js"></script>
-  <!-- Your own photo + settings (created by tools/embed-photo.js, never committed) -->
   <script src="my-portrait.js" onerror="this.remove()"></script>
+  <script src="preview.js"></script>
   <script src="animated-ascii.js"></script>
 </body>
 </html>

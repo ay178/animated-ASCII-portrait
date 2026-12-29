@@ -1,136 +1,46 @@
-# ✨ Animated ASCII Portrait
+# Animated ASCII Portrait
 
-Turn any photo into a **living portrait made of glowing ASCII characters**: it breathes,
-blinks, follows your cursor with its eyes, and its hair blows in the wind, strand by strand.
+Numbers fly from the edges of the screen and settle into an animated ASCII portrait. Use a photo with open eyes. The animation follows the upper and lower eyelid contours and moves the photo's own texture as the eyes open. The portrait breathes, blinks and follows your cursor.
 
-Plain HTML + CSS + JavaScript on a `<canvas>`. No libraries, no build step, no install, no
-server, and **your photo never leaves your computer**.
+## Run locally
 
-Follow [@aiwithaarzoo](https://www.instagram.com/aiwithaarzoo/) on Instagram for more AI builds like this.
+Run `node tools/serve.js` in this directory and visit [localhost](http://localhost:5173) in a modern browser. The detector needs HTTP to load the bundled WebAssembly files. No package installation or external service is required.
 
----
+1. Choose a photo or drop it on the page. An evenly lit, front-facing photo with a light background works best.
+2. The app detects one face automatically. A soft layer of photo detail fills the spaces between the ASCII characters. Once the full portrait appears, the camera zooms in on both eyes. The eyelids rise over 1.65 seconds, then the camera pulls back. If detection fails, the other effects continue without the close-up. Try a closer crop with both eyes clearly visible.
+3. Press **F** for fullscreen. The controls fade when the pointer is still. Move the pointer to show them, click for a ripple or use **Replay** to restart the reveal.
 
-## 1. Try it in 30 seconds
+The system's reduced motion preference skips the opening sequence in the preview and softens the background motion.
 
-1. Download this repo (**Code → Download ZIP**, then unzip) or `git clone` it.
-2. Double-click **`index.html`** to open it in Chrome, Edge, Firefox or Safari.
-3. Click **Choose a photo** (or drop a photo onto the page).
-4. Press **`C`**, then click **the eye on the left of the screen**, **the eye on the right**, and
-   **the bottom of the chin**. Blinking and eye-tracking switch on.
+## Download a video
 
-That's the whole portrait, live in your browser. Read on to make it permanent and fine-tune it.
+Choose **Download video** to render the entire 18-second sequence from the beginning in your current theme. It uses the window's aspect ratio with up to 1920 pixels on the long side. The file contains the portrait animation without sound, controls, or live pointer interactions. The preview pauses during export. Use **Cancel** or Escape to stop.
 
-## 2. Make it permanent (so it opens straight to your portrait)
+The browser chooses MP4 when H.264 encoding is supported, otherwise WebM. The frame-by-frame exporter uses 24 fps. Older browsers may record in real time instead. Keep the tab open until the download starts. For a single still image choose **Save PNG**.
 
-Browsers can't read the pixels of a local image file on their own, so a tiny script bakes
-your photo into a file the page can load. It needs [Node.js](https://nodejs.org) (no packages).
+Photos selected in the browser stay on your device and are forgotten when you reload the page.
 
-1. Copy your photo into this folder, e.g. `my-photo.jpg`.
-2. In a terminal, in this folder, run:
-   ```bash
-   node tools/embed-photo.js my-photo.jpg
-   ```
-   This creates **`my-portrait.js`** (your photo + settings).
-3. Open `index.html`, press **`C`** and click your eyes and chin. The page shows a block of
-   `eyes: … face: …` settings (it's also copied to your clipboard).
-4. Open `my-portrait.js` in any text editor and replace the `eyes` and `face` lines at the top
-   with that block. Save and reload the page.
+| Control | Action |
+| --- | --- |
+| P | Pause or resume animation |
+| F | Toggle fullscreen |
+| R | Replay the reveal and eye opening |
+| V | Download the full video |
+| T | Switch between dark and paper themes |
+| S | Save the current frame as a PNG |
 
-> 🔒 `my-portrait.js` and photo files are listed in `.gitignore`, so they are **never committed**.
-> Your photo stays private even if you push this repo to GitHub.
+## Optional embedded photo
 
-## 3. Fine-tune it (optional)
+Run `node tools/embed-photo.js my-photo.jpg` to embed a local photo. Keep the generated `my-portrait.js` private because it contains the photo. Older embedded eye coordinates are used only if automatic detection fails.
 
-All settings live at the top of `my-portrait.js` (or `portrait.js`). Positions are fractions of
-the photo: `x` 0 = left edge → 1 = right edge, `y` 0 = top → 1 = bottom.
-Press **`D`** to see every setting drawn as green shapes over your photo.
+## Vercel
 
-| Setting | What it does | Example |
-|---|---|---|
-| `eyes` | Eye centres and sizes, for blinking and gaze | set by pressing `C` |
-| `face` | Face oval; dark areas outside it are treated as hair | set by pressing `C` |
-| `wind` | Direction the hair blows: `x: 1` right, `x: -1` left, `y: -0.2` slightly up | `{ x: 1, y: -0.2 }` |
-| `body` | Dark clothing areas, so they breathe instead of blowing like hair | `[[[0.05,0.88],[0.2,0.87],[0.25,1],[0.05,1]]]` |
-| `hand` | Outline of a visible hand (polygon) | `[[0.23,0.55],[0.28,0.45],…]` |
-| `fingers` | Each finger as a line from knuckle to fingertip | `[[[0.23,0.55],[0.26,0.49],[0.29,0.46]], …]` |
+Run `node tools/build-static.js` to check the deployment build locally. Vercel runs the same command and publishes the `dist` directory. The public build excludes the optional embedded photo script. Each visitor chooses their own photo in the browser.
 
-To find coordinates for `body`, `hand` and `fingers`: open your photo in any image viewer that
-shows the cursor position, and divide by the photo's width/height. Or guess, press `D`, adjust.
-Leave them as `[]` if you don't need them.
+## Credits
 
-In `animated-ascii.js` you can also change:
+Video export uses [Mediabunny 1.28.0](https://www.npmjs.com/package/mediabunny/v/1.28.0) under the [Mozilla Public License 2.0](vendor/mediabunny/LICENSE). The unmodified source is included in the linked npm package.
 
-| Constant | Default | Effect |
-|---|---|---|
-| `CHAR_SIZE` | `9.5` | Character height in px. Lower = more detail, higher = chunkier |
-| `RAMP` | `" .:-~=+*?!7%8@0"` | Characters from lightest to densest |
-| `REVEAL_SECONDS` | `3.4` | Length of the opening reveal |
+Original project by [@aiwithaarzoo](https://www.instagram.com/aiwithaarzoo/). See the [MIT license](LICENSE).
 
-## Tips for the best result
-
-- **Background:** a plain white/light backdrop or a cut-out PNG with transparency works best.
-  The background is removed automatically, and loose flyaway hairs over it are kept as faint strokes.
-- **Lighting:** an evenly lit face with a clear contrast against the hair.
-- **Framing:** head and shoulders, face roughly in the upper middle. Landscape or portrait both work.
-- **Size:** around 700–1200 px wide is plenty; bigger photos just make `my-portrait.js` larger.
-
-## Controls
-
-| Do this | What happens |
-|---|---|
-| Move the mouse | Gentle ripples and a soft spotlight follow the cursor; the eyes follow you |
-| Click / tap | A ripple spreads through the portrait |
-| `C` | Set-up: click eyes and chin |
-| `D` | Show the photo and all settings as green shapes |
-| `T` | Switch between dark (colour on black) and paper (colour ink on white) |
-| `S` | Save the current frame as a PNG |
-| `R` | Replay the reveal |
-| Drop a photo | Load a different photo instantly |
-
-## What's alive
-
-- **Cinematic, borderless scene**: fills the window, fades in from black, starts close on the
-  eyes and pulls back; the portrait's edges feather into a drifting ASCII backdrop with a beam
-  of light, vignette, film grain and a soft glow
-- **Decoding reveal**: characters scramble, then settle, from the face outwards
-- **Breathing**: the lower body rises, widens slightly and sways
-- **Hair in the wind**: only some strands catch the wind (plus loose flyaways), pushed in the
-  `wind` direction and settling back, like real hair
-- **Flyaway hairs**: thin strands over the background drawn as faint `- / | \ ~` strokes
-- **Blinking** and **eyes that follow** your cursor
-- **Fingers**: each finger gets a bright core, a dark gap from its neighbour and a glint
-- **Shimmer**, dust, cursor ripples and click ripples; respects "reduce motion"
-
-## Share your portrait
-
-- **Privately:** zip the folder (including `my-portrait.js`) and send it. The receiver just
-  double-clicks `index.html`.
-- **As a public web page (GitHub Pages):** only if you're happy for your photo to be public,
-  delete the `my-portrait.js` line from `.gitignore`, commit it, push to GitHub, then go to
-  *Settings → Pages* and deploy from the main branch.
-
-## Files
-
-| File | What it is |
-|---|---|
-| `index.html` | The page |
-| `style.css` | Layout, welcome screen and messages |
-| `animated-ascii.js` | Everything else: photo → characters, animation, interaction (commented) |
-| `portrait.js` | Default settings, no photo (safe to commit) |
-| `my-portrait.js` | *Created by you*: your photo + settings (git-ignored) |
-| `tools/embed-photo.js` | Bakes a photo into `my-portrait.js` |
-
-## How it works
-
-1. The photo is drawn onto a tiny hidden canvas, one pixel per character.
-2. Each pixel's brightness (with a local-contrast boost) picks a bold character from
-   ` .:-~=+*?!7%8@0`: hair becomes light strokes, skin becomes solid `8 @ 0`. Each character
-   takes the photo's own colour, and a blurred copy on top makes it glow.
-3. The background (transparent, or white connected to the photo's edge) is removed, and the
-   characters near the edge fade out over ~60px so there's no visible border.
-4. Every frame, each character gets small offsets for breathing, hair, cursor and ripples; eye
-   characters are swapped to move the pupils and close the lids.
-
-## License
-
-[MIT](LICENSE): free to use, change and share.
+The local detector uses [MediaPipe Tasks Vision 0.10.22-rc.20250304](https://www.npmjs.com/package/@mediapipe/tasks-vision/v/0.10.22-rc.20250304) and Google's [Face Landmarker float16 v1 model](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task). The runtime and model are bundled in `vendor/mediapipe`. See the [MediaPipe license](vendor/mediapipe/mediapipe-license.txt).

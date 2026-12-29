@@ -1,0 +1,11 @@
+# Personal images and the optional embedded portrait
+/my-portrait.js
+/.vercel/
+/dist/
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[wW][eE][bB][pP]
+*.[gG][iI][fF]
+*.[aA][vV][iI][fF]
+*.[hH][eE][iI][cC]

@@ -6,7 +6,7 @@
  * blinking eyes that follow your cursor, a drifting ASCII backdrop with a beam
  * of light, film grain, a soft spotlight under the cursor, and click ripples.
  *
- * Plain JavaScript, no libraries, no build step. MIT licensed.
+ * Canvas renderer with local MediaPipe face landmarks and video export.
  */
 (() => {
   "use strict";
@@ -15,11 +15,18 @@
   // Light → dense. Plain keyboard characters, sorted by how much "ink" they use.
   const RAMP = "  .:-~=+*?!7%8@0";   // a space means "leave this spot black"
   const BG_RAMP = " .,:;~-";           // characters for the drifting backdrop
-  const SCRAMBLE = "!<>-_\\/[]{}=+*^?#%@$&01";
+  const SCRAMBLE = "0123456789";
   const FONT = "'Courier New', ui-monospace, Menlo, monospace";
   const CHAR_ASPECT = 0.6;             // monospace glyph width ÷ height
-  const CHAR_SIZE = 9.5;               // character height in px: smaller = more detail
+  const CHAR_SIZE = 7.4;               // character height in px: smaller = more detail
   const REVEAL_SECONDS = 3.4;
+  const REVEAL_END = REVEAL_SECONDS + 2;  // camera finishes after the last glyph settles
+  const ZOOM_START = REVEAL_END + .55;
+  const ZOOM_END = ZOOM_START + 3.2;
+  const LIFT_START = ZOOM_END + .18;
+  const LIFT_DURATION = 1.65;   // seconds; regular blinks have their own shorter timing
+  const RETURN_START = LIFT_START + LIFT_DURATION + .65;
+  const RETURN_END = RETURN_START + 3.4;
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   const canvas = document.getElementById("portrait");
@@ -30,14 +37,18 @@
   let image = null;
   let cells = [];        // every visible character of the portrait
   let grid = [];         // grid[row][col] -> cell or null
-  let eyes = [];
+  let eyes = [], eyelids = [];
   let cols = 0, rows = 0, cellW = 0, cellH = 0, offsetX = 0, offsetY = 0;
   let stage = { x: 0, y: 0, w: 0, h: 0 };   // the scene area (the whole window)
   let bg = { cols: 0, rows: 0, w: 0, h: 0, skip: null };
   let mouseRadius = 180;
   let grain = null;
   let startTime = performance.now();
-  let debug = false;
+  let pausedAt = null;
+  let redraw = false;
+  let exporting = null;
+  let loading = false;
+  const detailLayer = document.createElement("canvas");
 
   // Mouse: raw position, a smoothed position that glides after it, and a 0..1
   // "presence" that fades in and out so the effect never pops.
@@ -51,7 +62,11 @@
   // ---------- Helpers ----------
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
-  const easeOut = (x) => 1 - Math.pow(1 - clamp(x, 0, 1), 3);
+  // Ease the camera to rest with zero velocity and acceleration at each end.
+  function cameraEase(start, end, time) {
+    const u = clamp((time - start) / (end - start), 0, 1);
+    return u * u * u * (10 + u * (6 * u - 15));
+  }
   const hash = (a, b, c = 0) => {
     const s = Math.sin(a * 127.1 + b * 311.7 + c * 74.7) * 43758.5453;
     return s - Math.floor(s);
@@ -69,6 +84,7 @@
 
   // ---------- Layout: the portrait framed inside the window ----------
   function build() {
+    redraw = true;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const W = window.innerWidth, H = window.innerHeight;
     canvas.width = W * dpr; canvas.height = H * dpr;
@@ -80,14 +96,17 @@
     // The scene fills the whole window: no bars or frame, the backdrop runs edge to edge.
     stage = { x: 0, y: 0, w: W, h: H };
 
-    // Portrait fills the frame height and runs off the bottom edge, like a film close-up.
+    // Fit the whole photo, leaving room for the camera to drift.
     const imgAspect = image.width / image.height;
-    const portraitH = W >= H ? stage.h * (imgAspect > 1 ? 1.0 : 1.1) : Math.min(stage.h * 0.9, (stage.w * 0.96) / imgAspect);
-    rows = clamp(Math.round(portraitH / CHAR_SIZE), 40, 130);   // chunky but detailed characters
-    cols = Math.round((rows * imgAspect) / CHAR_ASPECT);
+    const portraitH = Math.min(stage.h, stage.w / imgAspect);
+    // Keep enough rows to show the pupils on more distant faces.
+    const eyeHeight = settings.eyes?.[0]?.h || 1;
+    const detail = Math.min(117, 4 / eyeHeight, portraitH / 5.3);
+    rows = clamp(Math.round(Math.max(detail, portraitH / CHAR_SIZE)), 48, 148);
+    cols = clamp(Math.round((rows * imgAspect) / CHAR_ASPECT), 1, 480);
     cellH = portraitH / rows; cellW = cellH * CHAR_ASPECT;
     offsetX = stage.x + (stage.w - cols * cellW) / 2;
-    offsetY = W >= H ? stage.y + stage.h * 0.04 : stage.y + (stage.h - rows * cellH) / 2;
+    offsetY = (stage.h - rows * cellH) / 2;
     mouseRadius = Math.max(100, stage.h * 0.16);
 
     // Shrink the photo to one pixel per character and read the pixels.
@@ -201,7 +220,7 @@
     }
 
     // Backdrop grid: bigger, faint characters. Skip spots hidden behind the portrait.
-    bg.h = cellH * 2; bg.w = bg.h * CHAR_ASPECT;
+    bg.h = Math.max(14, cellH * 2); bg.w = bg.h * CHAR_ASPECT;
     bg.cols = Math.ceil(stage.w / bg.w); bg.rows = Math.ceil(stage.h / bg.h);
     bg.skip = new Uint8Array(bg.cols * bg.rows);
     for (let r = 0; r < bg.rows; r++) for (let c = 0; c < bg.cols; c++) {
@@ -217,7 +236,7 @@
 
     // Feather: how many cells each character is from the background (or the photo's edge).
     // Characters near the edge fade out, so the portrait melts into the backdrop.
-    const FEATHER = Math.round(60 / cellH);   // ~60px soft edge, whatever the character size
+    const FEATHER = clamp(Math.round(32 / cellH), 2, 8);
     const dist = new Float32Array(cols * rows).fill(FEATHER);
     const queue = [];
     for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
@@ -245,9 +264,23 @@
       }
     }
 
+    // Preserve fine features between the characters, using the same edge fade
+    // as the text so white backgrounds and transparent cutouts stay removed.
+    const mask = octx.createImageData(cols, rows);
+    for (const cell of cells) mask.data[(cell.r * cols + cell.c) * 4 + 3] = 255 * cell.fade;
+    octx.putImageData(mask, 0, 0);
+    const factor = Math.min(2, 2400 / Math.max(image.width, image.height));
+    detailLayer.width = Math.round(image.width * factor);
+    detailLayer.height = Math.round(image.height * factor);
+    const layer = detailLayer.getContext("2d");
+    layer.drawImage(image, 0, 0, detailLayer.width, detailLayer.height);
+    layer.globalCompositeOperation = "destination-in";
+    layer.drawImage(off, 0, 0, detailLayer.width, detailLayer.height);
+
     addFlyaways();
     applyTheme();
     buildEyes();
+    prepareFlight();
   }
 
   // Flyaway hairs: thin strands that reach out over the photo's white background.
@@ -315,9 +348,7 @@
   }
 
   // Character + colour for every cell depend on the theme.
-  function applyTheme() {
-    document.body.dataset.theme = theme;
-    for (const cell of cells) {
+  function colourCell(cell) {
       const { lum, R, G, B } = cell;
       // High contrast: shadows thin out, skin and highlights become bright solid glyphs.
       const n = clamp(((theme === "dark" ? lum : 1 - lum) - 0.04) / 0.92, 0, 1);
@@ -333,6 +364,12 @@
       const value = theme === "dark" ? 120 + ink * 135 : 110 - ink * 100;
       r = clamp((r / m) * value, 0, 255) | 0; g = clamp((g / m) * value, 0, 255) | 0; b = clamp((b / m) * value, 0, 255) | 0;
       cell.color = `rgb(${r},${g},${b})`;
+  }
+  function applyTheme() {
+    document.body.dataset.theme = theme;
+    for (const cell of cells) {
+      colourCell(cell);
+      if (cell.lid) colourCell(cell.lid);
     }
     // Film grain texture, made once.
     grain = document.createElement("canvas");
@@ -347,41 +384,264 @@
     grain = ctx.createPattern(grain, "repeat");
   }
 
-  // Collect the cells inside each eye so we can blink and move the pupils.
+  // Keep gaze motion near the iris and leave the corners of the eye fixed.
   function buildEyes() {
-    eyes = (settings.eyes || []).map((e) => {
-      const cx = e.x * cols, cy = e.y * rows, rx = (e.w * cols) / 2, ry = Math.max((e.h * rows) / 2, 1.5);
-      const list = [];
-      for (let r = Math.floor(cy - ry); r <= Math.ceil(cy + ry); r++) {
-        for (let c = Math.floor(cx - rx); c <= Math.ceil(cx + rx); c++) {
-          const cell = grid[r] && grid[r][c];
-          if (!cell) continue;
-          const u = (c - cx) / rx, v = (r - cy) / ry;
-          if (u * u + v * v <= 1) { cell.eye = { u, v }; list.push(cell); }
-        }
+    eyes = settings.eyes || [];
+    for (const e of eyes) {
+      const rx = Math.max(1.6, e.w * cols / 2);
+      const ry = Math.max(1.25, e.h * rows / 2);
+      const cos = Math.cos(e.angle || 0), sin = Math.sin(e.angle || 0);
+      for (const cell of cells) {
+        const dx = (cell.c + .5 - e.x * cols) * cellW;
+        const dy = (cell.r + .5 - e.y * rows) * cellH;
+        const u = (cos * dx + sin * dy) / (rx * cellW);
+        const v = (cos * dy - sin * dx) / (ry * cellH);
+        const d2 = u * u + v * v;
+        if (d2 > 1.6) continue;
+        cell.delay = .48 + cell.seed * .31;
+        cell.hair = 0;
+        cell.eye = (1 - smooth(.05, 1.15, d2)) * Math.min(1, rx / 5);
       }
-      // Eyelid colour = skin just above the eye.
-      const lid = grid[Math.round(cy - ry - 1.5)]?.[Math.round(cx)] || list[0];
-      for (const cell of list) cell.eye.lid = lid;
-      return { cells: list, cx, cy, rx, ry };
-    });
+    }
+    eyelids = eyes.map(makeEyelid);
   }
 
-  // 0 = open, 1 = closed. Blinks every few seconds, sometimes twice.
-  function blinkAmount(t) {
-    const period = 4.2;
-    const n = Math.floor(t / period);
-    const local = t - n * period - hash(n, 3) * 1.5;
-    const one = (x) => (x > 0 && x < 0.22 ? Math.sin((x / 0.22) * Math.PI) : 0);
-    return Math.max(one(local), hash(n, 9) > 0.7 ? one(local - 0.3) : 0);
+  function eyeOpenness(t, index) {
+    // A nearly synchronous pair, easing into the lift and slowing at the top.
+    const p = clamp((t - LIFT_START - index * .028) / LIFT_DURATION, 0, 1);
+    if (p < 1) return smooth(0, 1, p) + .7 * p * p * (1 - p) ** 2;
+
+    // Keep the first blink clear of the reveal. Closing is faster than reopening.
+    const idle = t - (LIFT_START + LIFT_DURATION + 3);
+    if (idle < 0 || (reduceMotion && !exporting)) return 1;
+    const n = Math.floor(idle / 4.7);
+    const elapsed = idle - n * 4.7 - hash(n, 3) * 1.7;
+    const blink = x => smooth(0, .105, x) * (1 - smooth(.135, .37, x));
+    return 1 - Math.max(blink(elapsed), hash(n, 9) > .76 ? blink(elapsed - .47) : 0);
+  }
+
+  // Each eyelid is a deformation of the original image. The contours come
+  // from the two separate arcs of the eyelid, in the photo's coordinates.
+  function makeEyelid(e) {
+    const W = detailLayer.width, H = detailLayer.height;
+    const layer = detailLayer.getContext("2d");
+    const cx = e.x * W, cy = e.y * H;
+    const cos = Math.cos(e.angle || 0), sin = Math.sin(e.angle || 0);
+    const size = e.w * W / 1.17;
+    const half = Math.ceil(size * .82);
+    const x0 = Math.max(0, Math.floor(cx) - half), y0 = Math.max(0, Math.floor(cy) - half);
+    const w = Math.min(W - x0, 2 * half), h = Math.min(H - y0, 2 * half);
+    if (size < 4 || w <= 1 || h <= 1) return;
+    const original = layer.getImageData(x0, y0, w, h);
+    const pixels = original.data;
+    const result = layer.createImageData(w, h);
+    const out = result.data;
+    out.set(pixels);
+
+    function arc(points, sign) {
+      // Optional older embedded settings contain only eye centres and sizes.
+      if (!points) return x => sign * e.h * H * .4 * Math.max(0, 1 - (2*x / size)**2);
+      const curve = points.map(([u,v]) => {
+        const dx = u * W - cx, dy = v * H - cy;
+        return [dx*cos + dy*sin, dy*cos - dx*sin];
+      }).sort((a,b) => a[0] - b[0]);
+      return x => {
+        let i = 1;
+        while (i < curve.length - 1 && x > curve[i][0]) i++;
+        const a = curve[i-1], b = curve[i];
+        const f = clamp((x-a[0]) / Math.max(.001,b[0]-a[0]), 0, 1);
+        return a[1] + f * (b[1] - a[1]);
+      };
+    }
+    const upper = arc(e.upper, -1), lower = arc(e.lower, 1);
+    // The mesh can fall just inside a dark lash or iris. Find nearby skin
+    // along the lid normal before stretching it, keeping the fold in place.
+    function margin(curve, direction, padding) {
+      const count = 96, offsets = [];
+      for (let i = 0; i <= count; i++) {
+        const u = (i / count - .5) * 1.48;
+        const boundary = curve(u * size) / size;
+        const light = distance => {
+          const v = boundary + direction * distance;
+          const x = clamp(Math.floor(cx - x0 + size*(u*cos - v*sin)), 0, w-1);
+          const y = clamp(Math.floor(cy - y0 + size*(u*sin + v*cos)), 0, h-1);
+          const j = 4 * (y*w + x);
+          return .299*pixels[j] + .587*pixels[j+1] + .114*pixels[j+2];
+        };
+        const start = light(padding);
+        let offset = padding;
+        for (let step = 1; step <= 18; step++) {
+          const d = padding + step * .012;
+          if (light(d) > start * 1.45 + 14 && light(d+.012) > start * 1.35 + 10) {
+            offset = d + .014;
+            break;
+          }
+        }
+        offsets.push(offset);
+      }
+      const filtered = offsets.map((_,i) => {
+        let sum = 0;
+        for (let j = -3; j <= 3; j++) sum += (4-Math.abs(j))*offsets[clamp(i+j,0,count)];
+        return Math.max(sum / 16, offsets[i] * .94);
+      });
+      return u => {
+        const index = clamp((u / 1.48 + .5)*count, 0, count-.001);
+        const i = Math.floor(index);
+        return filtered[i] + (filtered[i+1]-filtered[i])*(index-i);
+      };
+    }
+    const aboveLashes = margin(upper, -1, .042);
+    const belowLashes = margin(lower, 1, .035);
+    // Precompute the strip of pixels that actually moves. Corners stay anchored.
+    const field = [];
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const dx = x + x0 + .5 - cx, dy = y + y0 + .5 - cy;
+      const u = (dx*cos + dy*sin) / size, v = (dy*cos - dx*sin) / size;
+      if (Math.abs(u) > .74) continue;
+      const upperMargin = aboveLashes(u), lowerMargin = belowLashes(u);
+      // Widen the blend only where a dark rim continues past a corner.
+      const rim = smooth(.08, .13, upperMargin + lowerMargin);
+      const edge = 1 - smooth(.43 + .19*rim, .61 + .13*rim, Math.abs(u));
+      const a = upper(u * size) / size, b = lower(u * size) / size;
+      const top = a - upperMargin * edge;
+      const bottom = b + lowerMargin * edge;
+      const gap = bottom - top;
+      if (gap <= 0 || v < top - .16 || v > bottom + .14) continue;
+      const blend = edge * smooth(top - .16, top - .045, v) * (1 - smooth(bottom + .03, bottom + .14, v));
+      const seam = a + (b-a) * (.66 + .11 * Math.cos(u * Math.PI));
+      field.push({ idx: (y*w+x)*4, x, y, v, top, bottom, seam, blend });
+    }
+
+    // The same moving pixels determine the colour of the overlying type.
+    const glyphs = [];
+    for (const cell of cells) {
+      if (cell.eye === undefined) continue;
+      const x = Math.floor((cell.c+.5) / cols * W) - x0;
+      const y = Math.floor((cell.r+.5) / rows * H) - y0;
+      if (x>=0 && x<w && y>=0 && y<h) glyphs.push({ cell, idx: (y*w+x)*4 });
+    }
+    let last = -1;
+    return open => {
+      if (last === open) return;
+      last = open;
+      if (open === 1) {
+        layer.putImageData(original, x0, y0);
+        for (const {cell} of glyphs) cell.lid = null;
+        return;
+      }
+      const closed = 1 - open;
+      const lowerClosed = 1 - smooth(.07, 1, open);
+      const soft = Math.max(.009, .7 / size);
+      for (const {idx,x,y,v,top,bottom,seam,blend} of field) {
+        const upperLine = top + (seam-top)*closed;
+        const lowerLine = bottom - (bottom-seam)*lowerClosed;
+        const distance = Math.min(v-upperLine, lowerLine-v);
+        const cover = 1 - smooth(-soft, soft, distance);
+        // Trace the skin backwards along the normal. The original lid margin
+        // tracks the moving edge, with progressively less stretch near the brow.
+        const above = v < (upperLine + lowerLine) * .5;
+        const travel = above ? upperLine - top : lowerLine - bottom;
+        const depth = above ? upperLine - v : v - lowerLine;
+        const span = Math.abs(travel) + (above ? .16 : .14);
+        const t = clamp(1 - depth/span, 0, 1);
+        // Keep the mapping monotonic even when there is a large eye opening.
+        const slide = travel * t * (1 - (1-t) * (1 - Math.abs(travel)/span));
+        const sx = clamp(x + slide*size*sin, 0, w-1.001);
+        const sy = clamp(y - slide*size*cos, 0, h-1.001);
+        const base = (Math.floor(sy)*w + Math.floor(sx))*4;
+        const tx = sx % 1, ty = sy % 1, row = w*4;
+        const lash = Math.exp(-(((v-upperLine) / Math.max(.014, .82/size))**2));
+        const weight = blend * smooth(0,.24,closed) * Math.max(cover, lash);
+        const shade = 1 - .61 * lash * (1 - smooth(.34, .55, Math.abs((x+x0-cx)/size)));
+        for (let k = 0; k < 3; k++) {
+          const j = base + k;
+          const color = (pixels[j]*(1-tx)+pixels[j+4]*tx)*(1-ty) +
+                        (pixels[j+row]*(1-tx)+pixels[j+row+4]*tx)*ty;
+          out[idx+k] = pixels[idx+k] + (color * shade - pixels[idx+k]) * weight;
+        }
+      }
+      layer.putImageData(result, x0, y0);
+      for (const {cell,idx} of glyphs) {
+        const R = out[idx], G = out[idx+1], B = out[idx+2];
+        const lid = {R,G,B,lum:(.299*R+.587*G+.114*B)/255,fade:cell.fade};
+        colourCell(lid);
+        cell.lid = lid;
+      }
+    };
+  }
+
+  // Seed the paths once so Replay and the downloaded video use the same flight.
+  function prepareFlight() {
+    const { w, h } = stage;
+    const density = clamp(w * h / (cells.length * 510), .045, .55);
+    for (const k of cells) {
+      const angle = hash(k.c,k.r,20) * 2 * Math.PI;
+      const x = Math.cos(angle), y = Math.sin(angle);
+      const distance = 1.12 / Math.max(Math.abs(x),Math.abs(y));
+      const depth = hash(k.c,k.r,21);
+      const end = 1.52 + k.delay * .77 + hash(k.c,k.r,22) * .96;
+      const duration = Math.min(end + .18, 1.7 + depth * 1.2);
+      k.flight = {
+        x: w * .5 * (1 + distance*x), y: h * .5 * (1 + distance*y),
+        bend: (.09 + hash(k.c,k.r,23) * .27) * (Math.sin(angle * 3) > 0 ? 1 : -1),
+        digit: String(Math.floor(hash(k.c,k.r,24) * 10)),
+        depth, duration, end, bright: hash(k.c,k.r,25) < density
+      };
+    }
+  }
+
+  function drawFlight(ctx, t, dark, toWorld) {
+    if (t >= REVEAL_END || (reduceMotion && !exporting)) return;
+    const palette = dark ? ["#b59bff","#9ce9ff","#f9f6ff"] : ["#6230c5","#175680","#211c34"];
+    const sizes = [11, 16, 23];
+    ctx.save();
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "center";
+    // Sparse large digits establish depth. The finer ones carry the photo's colour.
+    for (let tier = 0; tier < sizes.length; tier++) {
+      ctx.font = "bold " + sizes[tier] + "px " + FONT;
+      for (const cell of cells) {
+        const f = cell.flight;
+        if (!f.bright || Math.floor(f.depth ** 2 * 3) !== tier) continue;
+        const p = 1 - (f.end - t) / f.duration;
+        if (p < 0 || p >= 1) continue;
+        const [sx,sy] = toWorld(f.x, f.y);
+        const dx = offsetX + (cell.c+.5)*cellW - sx;
+        const dy = offsetY + (cell.r+.5)*cellH - sy;
+        const u = 1 - (1-p)**1.65;
+        const bend = f.bend * 4 * u * (1-u);
+        const x = sx + dx*u - dy*bend, y = sy + dy*u + dx*bend;
+        const scale = 1 + (cellH/sizes[tier] - 1) * smooth(.16,1,p);
+        const alpha = (.42 + f.depth*.54) * smooth(0,.14,p) * (1-smooth(.76,1,p));
+        ctx.save();
+        ctx.translate(x,y);
+        ctx.scale(scale,scale);
+        ctx.fillStyle = p < .65 ? palette[Math.floor(cell.seed*3)] : cell.color;
+        if (tier && p < .78) {
+          const trail = (1-u) * .026 / scale;
+          ctx.globalAlpha = alpha*.21;
+          ctx.fillText(f.digit,-dx*trail,-dy*trail);
+        }
+        ctx.globalAlpha = alpha;
+        ctx.fillText(f.digit,0,0);
+        ctx.restore();
+      }
+    }
+    ctx.restore();
   }
 
   // ---------- Draw one frame ----------
   function frame(now) {
     requestAnimationFrame(frame);
-    const W = window.innerWidth, H = window.innerHeight;
-    const t = (now - startTime) / 1000;
-    const motion = calib && !calib.done ? 0 : reduceMotion ? 0.2 : 1;   // hold still during set-up
+    if (exporting || !image || (pausedAt !== null && !redraw)) return;
+    redraw = false;
+    render(ctx, Math.max(0, ((pausedAt ?? now) - startTime) / 1000));
+  }
+
+  // The preview and the encoder use the same timeline, in seconds.
+  function render(ctx, t) {
+    const { w: W, h: H } = stage;
+    const motion = reduceMotion && !exporting ? 0.2 : 1;
     const dark = theme === "dark";
     const S = stage;
 
@@ -398,28 +658,53 @@
     mouse.sy += (mouse.y - mouse.sy) * 0.14;
     mouse.presence += ((mouse.active ? 1 : 0) - mouse.presence) * 0.06;
 
-    drawBackdrop(t, motion, dark);
+    drawBackdrop(ctx, t, motion, dark);
 
-    // Camera: starts close on the eyes and pulls back during the reveal,
-    // then keeps a slow drift and gentle push-in.
-    const face = settings.face || { x: 0.5, y: 0.35 };
-    const eyeY = eyes.length ? eyes[0].cy / rows : face.y;
-    const intro = easeOut(t / (REVEAL_SECONDS + 1.6));
-    const fx = offsetX + face.x * cols * cellW;
-    const fy = offsetY + (eyeY + (face.y - eyeY) * intro) * rows * cellH;
-    const zoom = (1 + (1 - intro) * 0.9 * motion) *
-                 (1 + motion * 0.05 * smooth(REVEAL_SECONDS, REVEAL_SECONDS + 5, t) * (0.5 - 0.5 * Math.cos(t * 0.14)));
-    const driftX = Math.sin(t * 0.21) * 8 * motion, driftY = Math.cos(t * 0.17) * 5 * motion;
+    // Finish the reveal, hold the entire portrait, then centre BOTH eyes.
+    const face = settings.face || { x: .5, y: .35 };
+    const eyeX = eyes.length ? eyes.reduce((sum, e) => sum + e.x, 0) / eyes.length : face.x;
+    const eyeY = eyes.length ? eyes.reduce((sum, e) => sum + e.y, 0) / eyes.length : face.y;
+    const fx = offsetX + eyeX * cols * cellW, fy = offsetY + eyeY * rows * cellH;
+    const intro = (1 - cameraEase(.6, REVEAL_END, t)) * motion;
+    const focus = eyes.length === 2 && motion === 1
+      ? cameraEase(ZOOM_START, ZOOM_END, t) * (1 - cameraEase(RETURN_START, RETURN_END, t)) : 0;
+    let closeZoom = 1;
+    if (focus) {
+      const [a,b] = eyes;
+      const spanX = (Math.abs(a.x - b.x) + Math.max(a.w, b.w)) * cols * cellW;
+      const spanY = (Math.abs(a.y - b.y) + Math.max(a.h, b.h)) * rows * cellH;
+      closeZoom = clamp(Math.min(.73 * W / spanX, .47 * H / spanY), 1, 6);
+    }
+    const baseZoom = 1 + intro * .45 + motion * .028 * smooth(RETURN_END, RETURN_END + 6, t);
+    // Interpolate the magnification ratio so wide and tight shots move evenly.
+    const zoom = baseZoom * Math.pow(closeZoom / baseZoom, focus);
+    const pan = intro + focus;
+    const driftX = (W / 2 - fx) * pan + Math.sin(t * .21) * 6 * motion * (1 - focus);
+    const driftY = (H / 2 - fy) * pan + Math.cos(t * .17) * 4 * motion * (1 - focus);
     const breathe = Math.sin(t * 1.25) * motion;  // ~12 breaths a minute
     ctx.save();
     ctx.translate(fx + driftX, fy + driftY);
     ctx.scale(zoom, zoom);
     ctx.translate(-fx, -fy);
 
+    // Deform the source before compositing, so the camera and type stay aligned.
+    eyelids.forEach((update,i) => update?.(eyeOpenness(t,i)));
+
+    // Use more of the original detail in the close-up, with visible glyphs throughout.
+    const resolve = smooth(3.3, REVEAL_END, t);
+    const clarity = resolve * ((dark ? .54 : .62) + .31 * focus);
+    const letterOpacity = 1 - resolve * (.21 + .54 * focus);
+    if (clarity > 0) {
+      ctx.globalAlpha = clarity;
+      ctx.drawImage(detailLayer, offsetX, offsetY, cols * cellW, rows * cellH);
+      ctx.globalAlpha = 1;
+    }
+
     // Screen → portrait space (so the cursor lines up even while zoomed).
     const toWorld = (sx, sy) => [(sx - fx - driftX) / zoom + fx, (sy - fy - driftY) / zoom + fy];
+    drawFlight(ctx, t, dark, toWorld);
     const [mx, my] = toWorld(mouse.sx, mouse.sy);
-    const R = mouseRadius / zoom, pres = mouse.presence;
+    const R = mouseRadius / zoom, pres = exporting ? 0 : mouse.presence * (1 - focus * .9);
 
     // Soft spotlight under the cursor.
     if (pres > 0.01) {
@@ -431,13 +716,12 @@
     }
 
     // Eyes follow the cursor (or wander when idle).
-    const eyeMidX = offsetX + (eyes.length ? eyes.reduce((s, e) => s + e.cx, 0) / eyes.length : 0) * cellW;
-    const eyeMidY = offsetY + (eyes.length ? eyes[0].cy : 0) * cellH;
+    const eyeMidX = fx, eyeMidY = fy;
     const wanderX = Math.sin(t * 0.4) * 0.4, wanderY = Math.sin(t * 0.3) * 0.2;
     const targetX = wanderX + (clamp((mx - eyeMidX) / 300, -1, 1) - wanderX) * pres;
     const targetY = wanderY + (clamp((my - eyeMidY) / 300, -1, 1) - wanderY) * pres;
     gaze.x += (targetX - gaze.x) * 0.08; gaze.y += (targetY - gaze.y) * 0.08;
-    const blink = blinkAmount(t);
+    const gazeWeight = smooth(LIFT_START + .8, LIFT_START + LIFT_DURATION + .4, t) * motion;
     const wind = settings.wind || { x: 1, y: 0 };
     const chestX = offsetX + cols * cellW * 0.5;
 
@@ -449,24 +733,35 @@
     let lastStyle = "";
     const glowing = [];   // characters to re-draw with a light overlay
 
+    const left = (fx + (-fx - driftX) / zoom - offsetX - 36) / cellW;
+    const right = (fx + (W - fx - driftX) / zoom - offsetX + 36) / cellW;
+    const top = (fy + (-fy - driftY) / zoom - offsetY - 36) / cellH;
+    const bottom = (fy + (H - fy - driftY) / zoom - offsetY + 36) / cellH;
     for (const cell of cells) {
-      // Reveal: characters scramble, then settle into place.
-      const p = (t - cell.delay) / 0.7;
-      if (p <= 0) continue;
-      let ch = cell.ch, color = cell.color, alpha = cell.fade;
-      if (p < 1) {
-        alpha *= p;
-        ch = SCRAMBLE[(Math.floor(t * 30 + cell.seed * 100)) % SCRAMBLE.length];
-      }
-
+      if (cell.c < left || cell.c > right || cell.r < top || cell.r > bottom) continue;
+      const f = cell.flight;
+      const p = 1 - (f.end - t) / f.duration;
+      if (p < .73) continue;
+      const glyph = cell.lid || cell;
+      let ch = glyph.ch, color = glyph.color, alpha = cell.fade * letterOpacity;
       let x = offsetX + cell.c * cellW;
       let y = offsetY + cell.r * cellH;
+      if (p < 1) {
+        const q = (1-p)**1.65;
+        const [sx,sy] = toWorld(f.x, f.y);
+        const dx = x - sx, dy = y - sy;
+        const bend = f.bend * 4 * (1-q) * q;
+        x -= dx*q + dy*bend;
+        y += dx*bend - dy*q;
+        alpha *= smooth(.73, .96, p);
+        ch = f.bright ? f.digit : SCRAMBLE[Math.floor(t*13+cell.seed*10)%10];
+      }
       let glow = 0;
 
       // Shoulders rise and fall a little with each breath.
       // Breathing moves the whole lower body: the chest rises, widens slightly and settles,
       // and the shoulders sway a touch from side to side.
-      const lower = smooth(0.45, 1, cell.body);
+      const lower = cell.eye !== undefined ? 0 : smooth(0.45, 1, cell.body);
       y -= breathe * 3.2 * lower;
       x += (x - chestX) * 0.006 * breathe * lower + Math.sin(t * 0.55) * 1.6 * lower * motion;
 
@@ -494,13 +789,9 @@
         }
       }
 
-      // Eyes: move pupils toward the gaze, close the lids when blinking.
       if (cell.eye && p >= 1) {
-        const src = grid[cell.r - Math.round(gaze.y)]?.[cell.c - Math.round(gaze.x * 2)];
-        if (src && src.eye && Math.abs(cell.eye.u) < 0.85) { ch = src.ch; color = src.color; }
-        const lidLine = -1 + 2.2 * blink;   // lid moves from top (-1) to bottom
-        if (cell.eye.v < lidLine - 0.35) { ch = cell.eye.lid.ch; color = cell.eye.lid.color; }
-        else if (cell.eye.v < lidLine + 0.35 && blink > 0.05) { ch = "-"; color = dark ? "#2a2a2a" : "#111"; }
+        x += gaze.x * cellW * 1.25 * cell.eye * gazeWeight;
+        y += gaze.y * cellH * .42 * cell.eye * gazeWeight;
       }
 
       // Cursor: soft water-like ripples that keep rolling outward from the pointer.
@@ -547,37 +838,15 @@
     }
     ctx.globalAlpha = 1;
 
-    if (debug) {   // press D to check eye/face positions against the photo
-      ctx.globalAlpha = 0.4;
-      ctx.drawImage(image, offsetX, offsetY, cols * cellW, rows * cellH);
-      ctx.globalAlpha = 1;
-      ctx.strokeStyle = "lime"; ctx.lineWidth = 1;
-      const f = settings.face || {};
-      ctx.beginPath();
-      ctx.ellipse(offsetX + f.x * cols * cellW, offsetY + f.y * rows * cellH, f.w * cols * cellW, f.h * rows * cellH, 0, 0, 6.29);
-      for (const e of eyes) { ctx.moveTo(offsetX + (e.cx + e.rx) * cellW, offsetY + e.cy * cellH); ctx.ellipse(offsetX + e.cx * cellW, offsetY + e.cy * cellH, e.rx * cellW, e.ry * cellH, 0, 0, 6.29); }
-      for (const poly of settings.body || []) {
-        poly.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
-        ctx.closePath();
-      }
-      for (const line of settings.fingers || []) {
-        line.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
-      }
-      if (settings.hand) {
-        settings.hand.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
-        ctx.closePath();
-      }
-      ctx.stroke();
-    }
     ctx.restore();
 
-    if (dark) drawBloom(W, H);
-    drawLens(t, dark);
+    if (dark) drawBloom(ctx, W, H);
+    drawLens(ctx, t, dark);
     ctx.restore();
   }
 
   // Faint drifting ASCII "fog" behind the portrait, brighter inside a beam of light.
-  function drawBackdrop(t, motion, dark) {
+  function drawBackdrop(ctx, t, motion, dark) {
     const S = stage;
     ctx.font = `${bg.h * 0.95}px ${FONT}`;
     ctx.textBaseline = "top";
@@ -615,20 +884,20 @@
   // like a bright screen. Done at low resolution so it stays fast.
   const bloom = document.createElement("canvas");
   const bctx = bloom.getContext("2d");
-  function drawBloom(W, H) {
+  function drawBloom(ctx, W, H) {
     const bw = Math.ceil(W / 3), bh = Math.ceil(H / 3);
     if (bloom.width !== bw || bloom.height !== bh) { bloom.width = bw; bloom.height = bh; }
-    bctx.drawImage(canvas, 0, 0, bloom.width, bloom.height);
+    bctx.drawImage(ctx.canvas, 0, 0, bloom.width, bloom.height);
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = 0.6;
+    ctx.globalAlpha = 0.28;
     ctx.filter = "blur(5px)";
     ctx.drawImage(bloom, 0, 0, W, H);
     ctx.restore();
   }
 
   // Finishing touches over the whole frame: vignette, film grain, fade from black.
-  function drawLens(t, dark) {
+  function drawLens(ctx, t, dark) {
     const S = stage, cx = S.x + S.w / 2, cy = S.y + S.h / 2;
     const vig = ctx.createRadialGradient(cx, cy, S.h * 0.45, cx, cy, S.w * 0.66);
     vig.addColorStop(0, "rgba(0,0,0,0)");
@@ -638,7 +907,7 @@
 
     if (grain) {
       ctx.save();
-      ctx.globalAlpha = dark ? 0.05 : 0.06;
+      ctx.globalAlpha = 0.025;
       ctx.globalCompositeOperation = "overlay";
       ctx.translate(Math.random() * 160, Math.random() * 160);
       ctx.fillStyle = grain;
@@ -646,116 +915,308 @@
       ctx.restore();
     }
 
-    const fadeIn = 1 - smooth(0, 1.2, t);
+    const fadeIn = 1 - smooth(0, .56, t);
     if (fadeIn > 0) { ctx.fillStyle = `rgba(0,0,0,${fadeIn})`; ctx.fillRect(S.x, S.y, S.w, S.h); }
+  }
+
+  // Detect once per photo. The model, runtime and input all stay on this device.
+  let detectorPromise;
+  async function createDetector() {
+    const { FaceLandmarker, FilesetResolver } = await import("./vendor/mediapipe/vision_bundle.mjs");
+    const files = await FilesetResolver.forVisionTasks("./vendor/mediapipe");
+    return FaceLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: "./vendor/mediapipe/face_landmarker.task", delegate: "CPU" },
+      runningMode: "IMAGE",
+      numFaces: 1,
+      minFaceDetectionConfidence: 0.45,
+      minFacePresenceConfidence: 0.5
+    });
+  }
+
+  async function detectEyes(photo, ticket) {
+    detectorPromise ??= createDetector();
+    const detector = await detectorPromise;
+    if (ticket !== loadNumber) return null;
+    // Bound the size of the texture sent to the detector, keeping its aspect ratio.
+    const sample = document.createElement("canvas");
+    const scale = Math.min(1, 1280 / Math.max(photo.width, photo.height));
+    sample.width = Math.round(photo.width * scale);
+    sample.height = Math.round(photo.height * scale);
+    const context = sample.getContext("2d");
+    context.fillStyle = "white";
+    context.fillRect(0, 0, sample.width, sample.height);
+    context.drawImage(photo, 0, 0, sample.width, sample.height);
+    const face = detector.detect(sample).faceLandmarks[0];
+    if (!face) return null;
+
+    // Use the four corners and lid midpoints to fit a tilted mask for each eye.
+    function eye(left, right, top, bottom, upper, lower) {
+      const a = face[left], b = face[right], u = face[top], v = face[bottom];
+      const dx = (b.x - a.x) * sample.width, dy = (b.y - a.y) * sample.height;
+      const width = Math.hypot(dx, dy);
+      const gap = Math.hypot((u.x - v.x) * sample.width, (u.y - v.y) * sample.height);
+      return {
+        x: (a.x + b.x + u.x + v.x) / 4,
+        y: (u.y + v.y) / 2,
+        w: width * 1.17 / sample.width,
+        h: clamp(gap * 1.48, width * .39, width * .67) / sample.height,
+        angle: Math.atan2(dy, dx),
+        upper: upper.map(i => [face[i].x,face[i].y]),
+        lower: lower.map(i => [face[i].x,face[i].y])
+      };
+    }
+    const pair = [
+      eye(33,133,159,145,[33,246,161,160,159,158,157,173,133],[33,7,163,144,145,153,154,155,133]),
+      eye(362,263,386,374,[362,398,384,385,386,387,388,466,263],[362,382,381,380,374,373,390,249,263])
+    ];
+    if (!pair.every(e => e.x > 0 && e.x < 1 && e.y > 0 && e.y < 1 && e.w > 0)) return null;
+    const roll = Math.atan2((pair[1].y - pair[0].y) * sample.height,
+                            (pair[1].x - pair[0].x) * sample.width);
+    for (const e of pair) e.angle = roll + .38 * (e.angle - roll);
+    // Exclude the detected face from the wind field, even in an off-centre photo.
+    const xs = face.map(p => p.x), ys = face.map(p => p.y);
+    const left = Math.min(...xs), right = Math.max(...xs);
+    const top = Math.min(...ys), bottom = Math.max(...ys);
+    return {
+      eyes: pair,
+      face: { x: (left + right) / 2, y: (top + bottom) / 2,
+              w: (right - left) * .53, h: (bottom - top) * .54 }
+    };
   }
 
   // ---------- Loading photos ----------
   function load(src, newSettings) {
+    if (exporting) return;
+    loading = true;
     const img = new Image();
-    img.onload = () => {
+    const ticket = ++loadNumber;
+    const release = () => { if (src.startsWith("blob:")) URL.revokeObjectURL(src); };
+    img.onerror = () => {
+      release();
+      if (ticket === loadNumber) { loading = false; reportError(); }
+    };
+    img.onload = async () => {
+      release();
+      if (ticket !== loadNumber) return;
+      if (!img.width || !img.height || img.width / img.height > 6 || img.height / img.width > 6) {
+        loading = false;
+        reportError("Choose a less narrow image or crop it closer to the face.");
+        return;
+      }
+      showToast("Finding eyes…");
+      let detected = null, failed = false;
+      try {
+        detected = await detectEyes(img, ticket);
+      } catch (error) {
+        detectorPromise = null;
+        failed = true;
+        console.warn("Local eye detector unavailable", error);
+      }
+      if (ticket !== loadNumber) return;
+      showToast("");
+      loading = false;
       image = img;
-      if (newSettings) settings = newSettings;
-      startTime = performance.now();
+      settings = { wind: { x: 1, y: -.2 }, ...newSettings, ...detected };
       build();
+      restart();
+      welcome.hidden = true;
+      controls.hidden = false;
+      if (!cells.length) reportError("No visible detail found. Try a photo with more contrast.");
+      else if (failed && !eyes.length) reportError("Eye detection unavailable. Open the app on localhost in a WebGL-enabled browser.");
+      else if (!eyes.length) reportError("Couldn’t find both eyes. Try a clearer, front-facing photo.");
     };
     img.src = src;
   }
 
   // ---------- Choosing a photo in the browser ----------
   // Nothing is uploaded anywhere: the photo is read and drawn right here on your computer.
-  const welcome = document.getElementById("welcome");
+  let loadNumber = 0, toastTimer;
+  const byId = (id) => document.getElementById(id);
+  const welcome = byId("welcome");
+  const controls = byId("controls");
+  const drop = byId("drop");
+  const motionButton = byId("motion");
   const toast = document.getElementById("toast");
-  const showToast = (html) => { toast.innerHTML = html; toast.hidden = !html; };
+  const showToast = (html, duration) => {
+    clearTimeout(toastTimer);
+    toast.innerHTML = html;
+    toast.hidden = !html;
+    if (duration) toastTimer = setTimeout(() => showToast(""), duration);
+  };
+  function reportError(message = "Couldn’t open that file. Try a JPG, PNG or WebP photo.") {
+    showToast(message, 5500);
+  }
 
   function loadFile(file) {
-    if (!file || !file.type.startsWith("image/")) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      // A new photo: keep the wind/clothing defaults, but eyes and hand are unknown until set up.
-      const base = window.PORTRAIT_SETTINGS || {};
-      load(reader.result, { face: base.face || { x: 0.5, y: 0.42, w: 0.18, h: 0.28 }, wind: base.wind });
-      if (welcome) welcome.hidden = true;
-      showToast("Photo loaded. Press <b>C</b> and click your eyes and chin to switch on blinking and eye-tracking.");
-      setTimeout(() => { if (!calib) showToast(""); }, 8000);
-    };
-    reader.readAsDataURL(file);
+    if (!file || exporting) return;
+    if (!file.type.startsWith("image/")) return reportError();
+    load(URL.createObjectURL(file));
   }
-  window.addEventListener("dragover", (e) => e.preventDefault());
-  window.addEventListener("drop", (e) => { e.preventDefault(); loadFile(e.dataTransfer.files[0]); });
-  const picker = document.getElementById("picker");
-  if (picker) picker.addEventListener("change", () => loadFile(picker.files[0]));
-
-  // ---------- Set-up mode (press C): click left eye, right eye, chin ----------
-  let calib = null;
-  const CALIB_STEPS = ["the centre of the eye on the <b>left</b> of the screen",
-                       "the centre of the eye on the <b>right</b> of the screen",
-                       "the <b>bottom of the chin</b>"];
-  function startCalib() {
-    if (!image) return;
-    calib = { pts: [] };
-    startTime = performance.now() - 60000;   // skip the intro so the camera stands still
-    showToast(`Set-up 1/3: click ${CALIB_STEPS[0]}. <i>(Esc to cancel)</i>`);
-  }
-  function calibClick(x, y) {
-    // The camera is still during set-up, so screen → photo is a simple mapping.
-    calib.pts.push([(x - offsetX) / (cols * cellW), (y - offsetY) / (rows * cellH)]);
-    const n = calib.pts.length;
-    if (n < 3) { showToast(`Set-up ${n + 1}/3: click ${CALIB_STEPS[n]}.`); return; }
-    const [[lx, ly], [rx, ry], [, chinY]] = calib.pts;
-    const dx = Math.abs(rx - lx), eyeY = (ly + ry) / 2, aspect = image.width / image.height;
-    const r3 = (v) => Math.round(v * 1000) / 1000;
-    const ew = r3(dx * 0.45), eh = r3(dx * 0.45 * aspect * 0.42);
-    const eyesSet = [{ x: r3(lx), y: r3(ly), w: ew, h: eh }, { x: r3(rx), y: r3(ry), w: ew, h: eh }];
-    const faceSet = { x: r3((lx + rx) / 2), y: r3(eyeY + (chinY - eyeY) * 0.25), w: r3(dx), h: r3((chinY - eyeY) * 0.83) };
-    settings = Object.assign({}, settings, { eyes: eyesSet, face: faceSet });
-    calib = null;
-    build();
-    const code = `eyes: [\n    ${JSON.stringify(eyesSet[0])},\n    ${JSON.stringify(eyesSet[1])}\n  ],\n  face: ${JSON.stringify(faceSet)},`
-      .replace(/"(\w+)":/g, "$1: ").replace(/,(?=\w)/g, ", ");
-    if (navigator.clipboard) navigator.clipboard.writeText(code).catch(() => {});
-    showToast(`Done! Blinking and eye-tracking are on. To keep these, paste into the settings in
-      <b>my-portrait.js</b> (or portrait.js), replacing the eyes/face lines:<pre>${code}</pre>
-      <i>Press D to check the green shapes. Click anywhere to close.</i>`);
-    calib = { done: true };
-  }
+  window.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    if (!exporting && e.dataTransfer.types.includes("Files")) drop.hidden = false;
+  });
+  window.addEventListener("dragleave", (e) => { if (!e.relatedTarget) drop.hidden = true; });
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    drop.hidden = true;
+    loadFile(e.dataTransfer.files[0]);
+  });
+  const picker = byId("picker");
+  byId("choose").onclick = byId("change").onclick = () => picker.click();
+  picker.onchange = () => { loadFile(picker.files[0]); picker.value = ""; };
 
   // ---------- Interaction ----------
   const setMouse = (x, y) => {
     if (!mouse.active && mouse.presence < 0.05) { mouse.sx = x; mouse.sy = y; }  // no swoop in from far away
     mouse.x = x; mouse.y = y; mouse.active = true;
   };
-  window.addEventListener("pointermove", (e) => setMouse(e.clientX, e.clientY));
+  canvas.addEventListener("pointermove", (e) => setMouse(e.clientX, e.clientY));
+  canvas.addEventListener("pointerleave", () => { mouse.active = false; });
   document.addEventListener("pointerleave", () => { mouse.active = false; });
   window.addEventListener("blur", () => { mouse.active = false; });
-  window.addEventListener("pointerdown", (e) => {
-    if (e.target.closest && e.target.closest("#welcome, #toast pre")) return;
-    if (calib && calib.done) { calib = null; showToast(""); return; }
-    if (calib) { calibClick(e.clientX, e.clientY); return; }
+  canvas.addEventListener("pointerdown", (e) => {
+    if (exporting || pausedAt !== null) return;
     setMouse(e.clientX, e.clientY);
     ripples.push({ x: e.clientX, y: e.clientY, t: (performance.now() - startTime) / 1000 });
   });
-  window.addEventListener("keydown", (e) => {
-    const k = e.key.toLowerCase();
-    if (k === "t") { theme = theme === "dark" ? "paper" : "dark"; localStorage.setItem("ascii-theme", theme); applyTheme(); }
-    if (k === "s") {   // save the current frame
-      const dpr = canvas.width / window.innerWidth;
-      const out = document.createElement("canvas");
-      out.width = Math.round(stage.w * dpr); out.height = Math.round(stage.h * dpr);
-      out.getContext("2d").drawImage(canvas, stage.x * dpr, stage.y * dpr, out.width, out.height, 0, 0, out.width, out.height);
-      const a = document.createElement("a");
-      a.download = "animated-ascii-portrait.png"; a.href = out.toDataURL("image/png"); a.click();
+  function setPaused(paused) {
+    if (pausedAt !== null) startTime += performance.now() - pausedAt;
+    pausedAt = paused ? performance.now() : null;
+    revealControls();
+    motionButton.querySelector("use").setAttribute("href", paused ? "#play" : "#pause");
+    motionButton.setAttribute("aria-label", paused ? "Play animation" : "Pause animation");
+  }
+  function restart() {
+    setPaused(false);
+    ripples.length = 0;
+    gaze.x = gaze.y = mouse.presence = 0;
+    const skipIntro = RETURN_END + .1;
+    startTime = performance.now() - (reduceMotion ? skipIntro * 1000 : 0);
+  }
+  async function downloadVideo() {
+    if (exporting || !image) return;
+    if (loading) return showToast("Please wait for the photo to load.", 2500);
+    if (!cells.length) return reportError("Choose a photo with more detail.");
+    clearTimeout(resizeTimer);
+    const job = new AbortController();
+    exporting = job;
+    revealControls();
+    const started = performance.now();
+    const savedGaze = { ...gaze };
+    const savedRipples = ripples.splice(0);
+    const progress = byId("progress");
+    const update = fraction => {
+      progress.value = Math.round(fraction * 100);
+      byId("percent").textContent = progress.value + "%";
+    };
+    showToast("");
+    update(0);
+    byId("exporting").hidden = false;
+    controls.classList.add("busy");
+    gaze.x = gaze.y = mouse.presence = 0;
+    try {
+      const { makeVideo } = await import("./video-export.js");
+      const blob = await makeVideo(stage, render, update, job.signal);
+      job.signal.throwIfAborted();
+      if (!blob.size) throw new Error("Empty video");
+      const link = document.createElement("a");
+      const extension = blob.type === "video/mp4" ? "mp4" : "webm";
+      link.download = "animated-ascii-portrait." + extension;
+      link.href = URL.createObjectURL(blob);
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+      showToast(extension.toUpperCase() + " video ready. Check your downloads.", 4000);
+    } catch (error) {
+      if (job.signal.aborted) showToast("Video export cancelled.", 2500);
+      else {
+        console.error("Video export failed", error);
+        reportError("Couldn’t export the video. Try opening localhost in Chrome or Edge.");
+      }
+    } finally {
+      exporting = null;
+      revealControls();
+      controls.classList.remove("busy");
+      byId("exporting").hidden = true;
+      Object.assign(gaze, savedGaze);
+      ripples.push(...savedRipples);
+      if (pausedAt === null) startTime += performance.now() - started;
+      if (stage.w !== innerWidth || stage.h !== innerHeight) build();
+      byId("video").focus();
     }
-    if (k === "r") startTime = performance.now();
-    if (k === "d") debug = !debug;
-    if (k === "c") startCalib();
-    if (k === "escape" && calib) { calib = null; showToast(""); }
+  }
+  byId("video").onclick = downloadVideo;
+  byId("cancel").onclick = () => exporting?.abort();
+  const fullscreen = byId("fullscreen");
+  let hideTimer;
+  function revealControls() {
+    clearTimeout(hideTimer);
+    document.body.classList.remove("immersive");
+    if (document.fullscreenElement && !exporting && pausedAt === null) {
+      hideTimer = setTimeout(() => document.body.classList.add("immersive"), 1900);
+    }
+  }
+  async function toggleFullscreen() {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await document.documentElement.requestFullscreen();
+    } catch {
+      showToast("Fullscreen is unavailable here. Try F11 in your browser.", 4500);
+    }
+  }
+  document.addEventListener("fullscreenchange", () => {
+    const active = !!document.fullscreenElement;
+    fullscreen.setAttribute("aria-label", active ? "Exit fullscreen" : "Fullscreen");
+    fullscreen.title = active ? "Exit fullscreen (Esc)" : "Fullscreen (F)";
+    revealControls();
+  });
+  window.addEventListener("pointermove", revealControls);
+  window.addEventListener("pointerdown", revealControls);
+  window.addEventListener("keydown", revealControls);
+  fullscreen.onclick = toggleFullscreen;
+  const actions = {
+    f: toggleFullscreen,
+    v: downloadVideo,
+    p: () => setPaused(pausedAt === null),
+    t: () => {
+      theme = theme === "dark" ? "paper" : "dark";
+      localStorage.setItem("ascii-theme", theme);
+      applyTheme();
+      redraw = true;
+    },
+    s: () => {
+      const a = document.createElement("a");
+      a.download = "animated-ascii-portrait.png";
+      a.href = canvas.toDataURL("image/png");
+      a.click();
+    },
+    r: restart,
+  };
+
+  motionButton.onclick = actions.p;
+  byId("replay").onclick = actions.r;
+  byId("theme").onclick = actions.t;
+  byId("save").onclick = actions.s;
+  window.addEventListener("keydown", (e) => {
+    if (!image || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+    const key = e.key.toLowerCase();
+    if (exporting) { if (key === "escape") exporting.abort(); return; }
+    if (Object.hasOwn(actions, key)) actions[key]();
   });
   let resizeTimer;
-  window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(build, 150); });
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    if (!exporting) resizeTimer = setTimeout(build, 150);
+  });
 
+  // Warm up during photo selection. Retry on demand if initialization fails.
+  if (location.protocol !== "file:") {
+    detectorPromise = createDetector();
+    detectorPromise.catch(() => { detectorPromise = null; });
+  }
   build();   // size the canvas right away, even before a photo is chosen
-  if (window.PORTRAIT_SRC) load(window.PORTRAIT_SRC);
-  else if (welcome) welcome.hidden = false;   // no photo yet: show the "choose a photo" screen
+  if (window.PORTRAIT_SRC) load(window.PORTRAIT_SRC, window.PORTRAIT_SETTINGS);
   requestAnimationFrame(frame);
 })();

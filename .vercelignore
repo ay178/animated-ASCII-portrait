@@ -1,0 +1,14 @@
+my-portrait.js
+dist/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.heic
+*.avif
+*.gif
+*.mp4
+*.webm
+*.mov
+*.svg
+*.env*

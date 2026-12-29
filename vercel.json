@@ -1,0 +1,11 @@
+{
+  "framework": null,
+  "buildCommand": "node tools/build-static.js",
+  "outputDirectory": "dist",
+  "headers": [
+    {
+      "source": "/vendor/mediapipe/(.*).wasm",
+      "headers": [{ "key": "Content-Type", "value": "application/wasm" }]
+    }
+  ]
+}
