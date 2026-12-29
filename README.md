@@ -7,14 +7,14 @@ Numbers fly from the edges of the screen and settle into an animated ASCII portr
 Run `node tools/serve.js` in this directory and visit [localhost](http://localhost:5173) in a modern browser. The detector needs HTTP to load the bundled WebAssembly files. No package installation or external service is required.
 
 1. Choose a photo or drop it on the page. An evenly lit, front-facing photo with a light background works best.
-2. The app detects one face automatically. A soft layer of photo detail fills the spaces between the ASCII characters. Once the full portrait appears, the camera zooms in on both eyes. The eyelids rise over 1.65 seconds, then the camera pulls back. If detection fails, the other effects continue without the close-up. Try a closer crop with both eyes clearly visible.
+2. The app automatically frames one face in a 16:9 landscape shot. It crops around the face and blends a soft background into any remaining space. Once the full portrait appears, the camera zooms in on both eyes. The eyelids rise over 1.65 seconds, then the camera pulls back. If detection fails, the other effects continue without the close-up. Try a closer crop with both eyes clearly visible.
 3. Press **F** for fullscreen. The controls fade when the pointer is still. Move the pointer to show them, click for a ripple or use **Replay** to restart the reveal.
 
 The system's reduced motion preference skips the opening sequence in the preview and softens the background motion.
 
 ## Download a video
 
-Choose **Download video** to render the entire 18-second sequence from the beginning in your current theme. It uses the window's aspect ratio with up to 1920 pixels on the long side. The file contains the portrait animation without sound, controls, or live pointer interactions. The preview pauses during export. Use **Cancel** or Escape to stop.
+Choose **Download video** to render the entire 18-second sequence from the beginning in your current theme. Both the video and PNG use a 1920 × 1080 landscape frame regardless of window size. The file contains the portrait animation without sound, controls, or live pointer interactions. The preview pauses during export. Use **Cancel** or Escape to stop.
 
 The browser chooses MP4 when H.264 encoding is supported, otherwise WebM. The frame-by-frame exporter uses 24 fps. Older browsers may record in real time instead. Keep the tab open until the download starts. For a single still image choose **Save PNG**.
 

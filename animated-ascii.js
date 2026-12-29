@@ -39,7 +39,12 @@
   let grid = [];         // grid[row][col] -> cell or null
   let eyes = [], eyelids = [];
   let cols = 0, rows = 0, cellW = 0, cellH = 0, offsetX = 0, offsetY = 0;
-  let stage = { x: 0, y: 0, w: 0, h: 0 };   // the scene area (the whole window)
+  // One landscape composition for the preview, PNG and video, even on a phone.
+  const stage = { x: 0, y: 0, w: 1280, h: 720 };
+  const aspect = stage.w / stage.h;
+  canvas.width = 1920;
+  canvas.height = 1080;
+  ctx.scale(canvas.width / stage.w, canvas.height / stage.h);
   let bg = { cols: 0, rows: 0, w: 0, h: 0, skip: null };
   let mouseRadius = 180;
   let grain = null;
@@ -82,31 +87,80 @@
     return inside;
   };
 
-  // ---------- Layout: the portrait framed inside the window ----------
+  // Crop towards the face. Stop enlarging before the forehead or chin would
+  // leave the shot, then extend the background into any remaining space.
+  function landscapeFrame(width, height, source) {
+    const ratio = width / height / aspect;
+    const fit = Math.min(1, 1 / ratio);
+    const fill = Math.max(1, 1 / ratio);
+    const face = source.face;
+    const limit = face ? Math.min(.395 / face.h, .44 / (face.w * ratio)) : fit;
+    const h = clamp(limit, fit, fill), w = h * ratio;
+    const place = (span, centre) => span <= 1 ? (1-span)/2 :
+      clamp(.5 - centre*span, 1-span, 0);
+    const x = place(w, face?.x ?? .5), y = place(h, face?.y ?? .5);
+    const point = ([u,v]) => [x + w*u, y + h*v];
+    const box = b => ({ ...b, x: x + b.x*w, y: y + b.y*h, w: b.w*w, h: b.h*h });
+    const mapped = { ...source };
+    if (face) mapped.face = box(face);
+    mapped.eyes = (source.eyes || []).map(e => ({
+      ...box(e), upper: e.upper?.map(point), lower: e.lower?.map(point)
+    }));
+    if (source.hand) mapped.hand = source.hand.map(point);
+    for (const key of ["fingers","body"]) {
+      if (source[key]) mapped[key] = source[key].map(line => line.map(point));
+    }
+    return { x, y, w, h, mapped };
+  }
+
+  function composeLandscape(photo, source) {
+    const { x, y, w, h, mapped } = landscapeFrame(photo.width, photo.height, source);
+    const frame = document.createElement("canvas");
+    const W = frame.width = 2400, H = frame.height = 1350;
+    const g = frame.getContext("2d");
+    g.imageSmoothingQuality = "high";
+    g.drawImage(photo, x*W, y*H, w*W, h*H);
+    if (w < .9999 || h < .9999) {
+      // Feather the photo into a low-resolution wash of its own colours.
+      // Composite before sampling the ASCII grid so digits build the sides too.
+      const horizontal = w < 1;
+      const fade = horizontal ? g.createLinearGradient(x*W,0,(x+w)*W,0)
+                              : g.createLinearGradient(0,y*H,0,(y+h)*H);
+      fade.addColorStop(0, "transparent");
+      fade.addColorStop(.1, "black");
+      fade.addColorStop(.9, "black");
+      fade.addColorStop(1, "transparent");
+      g.globalCompositeOperation = "destination-in";
+      g.fillStyle = fade;
+      g.fillRect(0,0,W,H);
+      const wash = document.createElement("canvas");
+      wash.width = 160;
+      wash.height = 90;
+      const bg = wash.getContext("2d");
+      bg.fillStyle = "#161622";
+      bg.fillRect(0, 0, wash.width, wash.height);
+      const scale = Math.max(236 / photo.width, 166 / photo.height);
+      const bw = scale * photo.width, bh = scale * photo.height;
+      bg.filter = "blur(17px) brightness(55%)";
+      bg.drawImage(photo, clamp(80 - (source.face?.x ?? .5)*bw, 198-bw, -38),
+                         clamp(45 - (source.face?.y ?? .5)*bh, 128-bh, -38), bw, bh);
+      g.globalCompositeOperation = "destination-over";
+      g.drawImage(wash,0,0,W,H);
+    }
+    image = frame;
+    settings = mapped;
+  }
+
   function build() {
     redraw = true;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const W = window.innerWidth, H = window.innerHeight;
-    canvas.width = W * dpr; canvas.height = H * dpr;
-    canvas.style.width = W + "px"; canvas.style.height = H + "px";
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    stage = { x: 0, y: 0, w: W, h: H };
     if (!image) return;
-
-    // The scene fills the whole window: no bars or frame, the backdrop runs edge to edge.
-    stage = { x: 0, y: 0, w: W, h: H };
-
-    // Fit the whole photo, leaving room for the camera to drift.
-    const imgAspect = image.width / image.height;
-    const portraitH = Math.min(stage.h, stage.w / imgAspect);
+    const portraitH = stage.h;
     // Keep enough rows to show the pupils on more distant faces.
     const eyeHeight = settings.eyes?.[0]?.h || 1;
     const detail = Math.min(117, 4 / eyeHeight, portraitH / 5.3);
     rows = clamp(Math.round(Math.max(detail, portraitH / CHAR_SIZE)), 48, 148);
-    cols = clamp(Math.round((rows * imgAspect) / CHAR_ASPECT), 1, 480);
-    cellH = portraitH / rows; cellW = cellH * CHAR_ASPECT;
-    offsetX = stage.x + (stage.w - cols * cellW) / 2;
-    offsetY = (stage.h - rows * cellH) / 2;
+    cols = Math.round(rows * aspect / CHAR_ASPECT);
+    cellH = portraitH / rows; cellW = stage.w / cols;
     mouseRadius = Math.max(100, stage.h * 0.16);
 
     // Shrink the photo to one pixel per character and read the pixels.
@@ -1015,8 +1069,7 @@
       if (ticket !== loadNumber) return;
       showToast("");
       loading = false;
-      image = img;
-      settings = { wind: { x: 1, y: -.2 }, ...newSettings, ...detected };
+      composeLandscape(img, { wind: { x: 1, y: -.2 }, ...newSettings, ...detected });
       build();
       restart();
       welcome.hidden = true;
@@ -1067,18 +1120,21 @@
   picker.onchange = () => { loadFile(picker.files[0]); picker.value = ""; };
 
   // ---------- Interaction ----------
-  const setMouse = (x, y) => {
+  const setMouse = event => {
+    const rect = canvas.getBoundingClientRect();
+    const x = (event.clientX - rect.left) * stage.w / rect.width;
+    const y = (event.clientY - rect.top) * stage.h / rect.height;
     if (!mouse.active && mouse.presence < 0.05) { mouse.sx = x; mouse.sy = y; }  // no swoop in from far away
     mouse.x = x; mouse.y = y; mouse.active = true;
   };
-  canvas.addEventListener("pointermove", (e) => setMouse(e.clientX, e.clientY));
+  canvas.addEventListener("pointermove", setMouse);
   canvas.addEventListener("pointerleave", () => { mouse.active = false; });
   document.addEventListener("pointerleave", () => { mouse.active = false; });
   window.addEventListener("blur", () => { mouse.active = false; });
   canvas.addEventListener("pointerdown", (e) => {
     if (exporting || pausedAt !== null) return;
-    setMouse(e.clientX, e.clientY);
-    ripples.push({ x: e.clientX, y: e.clientY, t: (performance.now() - startTime) / 1000 });
+    setMouse(e);
+    ripples.push({ x: mouse.x, y: mouse.y, t: (performance.now() - startTime) / 1000 });
   });
   function setPaused(paused) {
     if (pausedAt !== null) startTime += performance.now() - pausedAt;
@@ -1098,7 +1154,6 @@
     if (exporting || !image) return;
     if (loading) return showToast("Please wait for the photo to load.", 2500);
     if (!cells.length) return reportError("Choose a photo with more detail.");
-    clearTimeout(resizeTimer);
     const job = new AbortController();
     exporting = job;
     revealControls();
@@ -1143,7 +1198,6 @@
       Object.assign(gaze, savedGaze);
       ripples.push(...savedRipples);
       if (pausedAt === null) startTime += performance.now() - started;
-      if (stage.w !== innerWidth || stage.h !== innerHeight) build();
       byId("video").focus();
     }
   }
@@ -1205,18 +1259,12 @@
     if (exporting) { if (key === "escape") exporting.abort(); return; }
     if (Object.hasOwn(actions, key)) actions[key]();
   });
-  let resizeTimer;
-  window.addEventListener("resize", () => {
-    clearTimeout(resizeTimer);
-    if (!exporting) resizeTimer = setTimeout(build, 150);
-  });
 
   // Warm up during photo selection. Retry on demand if initialization fails.
   if (location.protocol !== "file:") {
     detectorPromise = createDetector();
     detectorPromise.catch(() => { detectorPromise = null; });
   }
-  build();   // size the canvas right away, even before a photo is chosen
   if (window.PORTRAIT_SRC) load(window.PORTRAIT_SRC, window.PORTRAIT_SETTINGS);
   requestAnimationFrame(frame);
 })();

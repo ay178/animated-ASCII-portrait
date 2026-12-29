@@ -29,7 +29,7 @@ figure { position:relative; width:100%; aspect-ratio:1; max-height:74vh; display
 figcaption { position:absolute; top:100%; gap:10px; font:12px Consolas,monospace; letter-spacing:.14em; color:#a8a3ba }
 #previewMotion { width:30px; height:30px; border-radius:50%; padding:0 }
 #previewMotion svg { width:14px; height:14px }
-#portrait { position:fixed; inset:0; touch-action:none }
+#portrait { position:fixed; inset:0; margin:auto; width:min(100vw, 177.777778vh); height:auto; aspect-ratio:16/9; touch-action:none }
 #controls:not(.busy) { transition:opacity .32s }
 .immersive #controls:not(.busy) { opacity:0; pointer-events:none }
 .immersive #portrait { cursor:none }
